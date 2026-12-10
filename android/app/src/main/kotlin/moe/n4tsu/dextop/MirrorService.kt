@@ -4941,7 +4941,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 log("laptopKeyboard requested=${laptopKeyboard.requested} deviceId=${laptopKeyboard.deviceId} " +
                     "displayId=${laptopKeyboard.displayId} ready=${laptopKeyboard.ready} " +
                     "pointerProfile=${activeVirtualPointerProfile()}")
-                InputDevice.getDeviceIds().mapNotNull(InputDevice::getDevice).forEach { device ->
+                InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }.forEach { device ->
                     val associated = runCatching {
                         InputDevice::class.java.getMethod("getAssociatedDisplayId").invoke(device)
                     }.getOrNull()
