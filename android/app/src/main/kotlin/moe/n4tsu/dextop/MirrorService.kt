@@ -4282,6 +4282,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             laptopFullHostHeightPx = maxOf(surface.height, content.height)
         }
         laptopModeActive = enabled
+        if (enabled) logDesktopStateSnapshot("laptop_mode", delayMs = 2_000L)
         if (!enabled) laptopAutoActivated = false
         laptopHostUniqueId = if (enabled) defaultDisplayUniqueId() else null
         if (!enabled) {
@@ -4904,6 +4905,65 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 }
             }
         }
+    }
+
+    /**
+     * Writes the facts needed to debug desktop windowing, cursor and keyboard
+     * routing into the session log, which the diagnostic report includes:
+     * the desktop settings, the desktop display's type and flags, the laptop
+     * keyboard's state, and the pointer and topology sections of
+     * `dumpsys input` / `dumpsys display`. One line per fact so the log's
+     * per-line limit never cuts a section short.
+     */
+    private fun logDesktopStateSnapshot(reason: String, delayMs: Long) {
+        if (!active) return
+        systemCursorExecutor.execute {
+            Thread.sleep(delayMs)
+            if (!active) return@execute
+            fun log(message: String) = OperationLog.i(this, "StateSnapshot", "$reason $message")
+            runCatching {
+                log("windowManager=${moe.n4tsu.dextop.plasma.WindowManagerSelection.current(this)} " +
+                    "environment=${desktopEnvironment.id} sdk=${Build.VERSION.SDK_INT}")
+                val resolver = contentResolver
+                listOf(
+                    "override_desktop_experience_features", "override_desktop_mode_features",
+                    "enable_non_resizable_multi_window", "force_desktop_mode_on_external_displays",
+                    "force_resizable_activities", "enable_freeform_support", "overlay_display_devices",
+                ).forEach { key -> log("global.$key=${Settings.Global.getString(resolver, key)}") }
+                listOf("mirror_built_in_display", "include_default_display_in_topology").forEach { key ->
+                    log("secure.$key=${Settings.Secure.getString(resolver, key)}")
+                }
+                getSystemService(DisplayManager::class.java).displays.forEach { display ->
+                    val type = runCatching { Display::class.java.getMethod("getType").invoke(display) }.getOrNull()
+                    log("display id=${display.displayId} type=$type flags=0x${display.flags.toString(16)} " +
+                        "target=${display.displayId == targetDisplayId}")
+                }
+                log("laptopKeyboard requested=${laptopKeyboard.requested} deviceId=${laptopKeyboard.deviceId} " +
+                    "displayId=${laptopKeyboard.displayId} ready=${laptopKeyboard.ready} " +
+                    "pointerProfile=${activeVirtualPointerProfile()}")
+                InputDevice.getDeviceIds().mapNotNull(InputDevice::getDevice).forEach { device ->
+                    val associated = runCatching {
+                        InputDevice::class.java.getMethod("getAssociatedDisplayId").invoke(device)
+                    }.getOrNull()
+                    if (device.isExternal || device.name.startsWith("Dextop")) {
+                        log("inputDevice id=${device.id} name=${device.name} sources=0x${device.sources.toString(16)} " +
+                            "external=${device.isExternal} associatedDisplay=$associated")
+                    }
+                }
+                val input = privilegedAccess.execute("dumpsys", "input").output
+                snapshotSection(input, "PointerChoreographer:", 60).forEach { log("input| $it") }
+                val displays = privilegedAccess.execute("dumpsys", "display").output
+                snapshotSection(displays, "Topology", 25).forEach { log("display| $it") }
+            }.onFailure { OperationLog.w(this, "StateSnapshot", "$reason snapshot failed", it) }
+        }
+    }
+
+    /** Up to [maxLines] non-blank lines of [dump] starting at the first line containing [marker]. */
+    private fun snapshotSection(dump: String, marker: String, maxLines: Int): List<String> {
+        val lines = dump.lines()
+        val start = lines.indexOfFirst { marker in it }
+        if (start < 0) return listOf("(no \"$marker\" section)")
+        return lines.drop(start).filter { it.isNotBlank() }.take(maxLines).map { it.trimEnd().take(300) }
     }
 
     private fun scheduleVirtualMouseReadyCheck(generation: Long, profile: String, attempt: Int) {
@@ -12104,13 +12164,14 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
      *
      * Under Dextop Book the key can also go straight to the focused app's
      * display: always on profiles that set directDeckKeyboardToApp, and
-     * otherwise whenever the uinput keyboard is not ready. Android 16 can
+     * otherwise whenever the uinput keyboard is not ready. Under the System
+     * window manager it goes to the desktop display while the uinput keyboard
+     * is not ready. Android 16 can
      * leave that keyboard unassociated with the overlay desktop (or deliver
      * its keys to the overlay's own focus instead of Book's app display), and
      * dropping every key then left laptop mode with no typing at all. A key
      * whose DOWN went direct always sends its UP the same way, so a press is
-     * never split across routes. Outside Book there is still only the uinput
-     * route, and a key is dropped while it is not ready.
+     * never split across routes.
      */
     private fun injectLaptopKeyboardEvent(
         keyCode: Int,
@@ -12119,10 +12180,17 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         repeatCount: Int
     ): Boolean {
         val shell = plasmaShell as? moe.n4tsu.dextop.plasma.CompositedWindowShell
+        val pressHeldDirect = action != KeyEvent.ACTION_DOWN && directDeckKeyDownTimes.containsKey(keyCode)
         if (shell != null) {
-            val pressHeldDirect = action != KeyEvent.ACTION_DOWN && directDeckKeyDownTimes.containsKey(keyCode)
             if (desktopEnvironment.directDeckKeyboardToApp || pressHeldDirect || !laptopKeyboard.ready) {
                 return injectDeckKeyDirectToApp(shell, keyCode, action, metaState, repeatCount)
+            }
+        } else if (pressHeldDirect || !laptopKeyboard.ready) {
+            // The System window manager: apps live on the desktop display
+            // itself, so its focused window takes the key directly.
+            val displayId = targetDisplayId
+            if (displayId >= 0) {
+                return injectDeckKeyToDisplay(displayId, keyCode, action, metaState, repeatCount)
             }
         }
         return laptopKeyboard.inject(keyCode, action, metaState, repeatCount)
@@ -12130,7 +12198,8 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     /** An on-screen key would reach the desktop now (see [injectLaptopKeyboardEvent]). */
     private fun laptopKeysDeliverable(): Boolean =
-        laptopKeyboard.ready || plasmaShell is moe.n4tsu.dextop.plasma.CompositedWindowShell
+        laptopKeyboard.ready || plasmaShell is moe.n4tsu.dextop.plasma.CompositedWindowShell ||
+            targetDisplayId >= 0
 
     /**
      * Delivers a deck key to the composited shell's host display instead of
@@ -12147,6 +12216,17 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     ): Boolean {
         val displayId = shell.hostKeyboardDisplayId()
         if (displayId < 0) return false
+        return injectDeckKeyToDisplay(displayId, keyCode, action, metaState, repeatCount)
+    }
+
+    /** Injects one deck key into [displayId]'s focused window, off the UI thread. */
+    private fun injectDeckKeyToDisplay(
+        displayId: Int,
+        keyCode: Int,
+        action: Int,
+        metaState: Int,
+        repeatCount: Int,
+    ): Boolean {
         val eventTime = SystemClock.uptimeMillis()
         val downTime = when (action) {
             KeyEvent.ACTION_DOWN -> directDeckKeyDownTimes.computeIfAbsent(keyCode) { eventTime }
@@ -12980,6 +13060,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 "externalConnected=${externalDisplays.connected} externalIds=${externalDisplays.displayIds} routedInputs=$routedInputCount"
             )
             movePhysicalMiceOntoDesktop("display_attached")
+            logDesktopStateSnapshot("session_start", delayMs = 5_000L)
             OperationLog.i(this, "DisplayGeometry", displayGeometrySnapshot("mirror_attached", width, height))
             if (!autoOnlySession) startVirtualMouse()
             if (!autoOnlySession && physicalExternalDisplayConnected && routePhysicalMouseToDextop) {
