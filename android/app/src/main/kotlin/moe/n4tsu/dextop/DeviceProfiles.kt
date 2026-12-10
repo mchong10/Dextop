@@ -82,6 +82,14 @@ internal object DeviceProfiles {
         vendor("motorola_lenovo", setOf("motorola", "lenovo"), "nativeMotorolaLenovoDesktop"),
         vendor("asus_zenui", setOf("asus", "rog"), "nativeAsusZenuiRogUiDesktop"),
         vendor("nothing_os", setOf("nothing"), "nativeNothingOsDesktop"),
+        // Android 16 desktop windowing hosts windows on an overlay display only
+        // when the display spec has no decoration flags; see pixelDesktop().
+        DesktopEnvironmentRule(
+            "pixel_desktop",
+            DeviceMatch(manufacturers = setOf("google"), minSdk = 36)
+        ) { identity ->
+            DesktopEnvironmentRegistry.pixelDesktop(identity)
+        },
         vendor("pixel_android", setOf("google"), "nativePixelAndroidDesktop")
     )
 

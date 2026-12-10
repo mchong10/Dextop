@@ -49,6 +49,18 @@ internal class SessionJournal(private val context: Context) {
             .commit()) { moe.n4tsu.dextop.InlineStrings.format(moe.n4tsu.dextop.localText("uiUnableToPersistTheOriginalValueOf0"), key) }
     }
 
+    fun rememberSecure(key: String, value: String?) {
+        if (preferences.contains("secure_present_$key")) return
+        check(preferences.edit()
+            .putBoolean("secure_present_$key", value != null)
+            .putString("secure_value_$key", value.orEmpty())
+            .commit()) { moe.n4tsu.dextop.InlineStrings.format(moe.n4tsu.dextop.localText("uiUnableToPersistTheOriginalValueOf0"), key) }
+    }
+
+    /** Every key recorded with [prefix] ("global_present_", "secure_present_"). */
+    private fun journaledKeys(prefix: String): List<String> =
+        preferences.all.keys.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }
+
     fun rememberSystem(key: String, value: String?) {
         if (preferences.contains("system_present_$key")) return
         check(preferences.edit()
@@ -104,19 +116,24 @@ internal class SessionJournal(private val context: Context) {
     fun restoreSystemSettings(): Boolean {
         if (!preferences.getBoolean("transaction_open", false)) return true
         val resolver = context.contentResolver
-        val keys = listOf(
-            "enable_freeform_support",
-            "force_resizable_activities",
-            "force_desktop_mode_on_external_displays"
-        )
-        keys.forEach { key ->
-            if (preferences.contains("global_present_$key")) {
-                val value = if (preferences.getBoolean("global_present_$key", false)) {
-                    preferences.getString("global_value_$key", "")
-                } else null
-                check(Settings.Global.putString(resolver, key, value)) {
-                    moe.n4tsu.dextop.InlineStrings.format(moe.n4tsu.dextop.localText("uiUnableToRestore0"), key)
-                }
+        // Restore every global the session journaled, not a fixed list: on
+        // Android 16 profiles the session also changes the desktop developer
+        // options (override_desktop_*, enable_non_resizable_multi_window), and
+        // a fixed list left them changed after every session.
+        journaledKeys("global_present_").forEach { key ->
+            val value = if (preferences.getBoolean("global_present_$key", false)) {
+                preferences.getString("global_value_$key", "")
+            } else null
+            check(Settings.Global.putString(resolver, key, value)) {
+                moe.n4tsu.dextop.InlineStrings.format(moe.n4tsu.dextop.localText("uiUnableToRestore0"), key)
+            }
+        }
+        journaledKeys("secure_present_").forEach { key ->
+            val value = if (preferences.getBoolean("secure_present_$key", false)) {
+                preferences.getString("secure_value_$key", "")
+            } else null
+            check(Settings.Secure.putString(resolver, key, value)) {
+                moe.n4tsu.dextop.InlineStrings.format(moe.n4tsu.dextop.localText("uiUnableToRestore0"), key)
             }
         }
         restoreSystemKeys(listOf("min_refresh_rate", "peak_refresh_rate"))

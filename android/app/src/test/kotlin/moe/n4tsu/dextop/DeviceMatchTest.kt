@@ -86,18 +86,31 @@ class DeviceMatchTest {
         assertEquals("window_manager", environment.mirrorStrategies.first())
     }
 
-    @Test fun modernPixelProfileForcesWindowingFlagsOnVirtualDisplay() {
-        val environment = DesktopEnvironmentRegistry.resolve(pixel.copy(sdk = 37))
-        assertEquals(DesktopStartupMode.SYSTEM_MANAGED, environment.startupMode)
-        assertFalse(environment.configureFreeformWindowing)
-        assertEquals("virtual_display", environment.mirrorStrategies.first())
-        assertEquals("1", environment.temporaryGlobalSettings["force_resizable_activities"])
-        assertEquals("1", environment.temporaryGlobalSettings["force_desktop_mode_on_external_displays"])
-        assertEquals(null, environment.temporaryGlobalSettings["override_desktop_experience_features"])
-        assertEquals(null, environment.temporaryGlobalSettings["override_desktop_mode_features"])
-        assertEquals(null, environment.temporaryGlobalSettings["enable_non_resizable_multi_window"])
-        assertEquals(null, environment.temporaryGlobalSettings["force_desktop_mode_on_secondary_displays"])
-        assertEquals(null, environment.temporaryGlobalSettings["enable_freeform_support"])
+    @Test fun modernPixelProfileRunsAndroidDesktopOnAFlaglessOverlay() {
+        for (sdk in listOf(36, 37)) {
+            val environment = DesktopEnvironmentRegistry.resolve(pixel.copy(sdk = sdk))
+            assertEquals("pixel_desktop", environment.id)
+            assertEquals(DesktopStartupMode.SYSTEM_MANAGED, environment.startupMode)
+            assertFalse(environment.configureFreeformWindowing)
+            assertTrue(environment.desktopEligibleOverlay)
+            assertTrue(environment.directDeckKeyboardToApp)
+            assertTrue(environment.pinPhysicalMouseToDesktop)
+            assertEquals("system", environment.defaultWindowManager)
+            assertEquals("virtual_display", environment.mirrorStrategies.first())
+            assertEquals("1", environment.temporaryGlobalSettings["force_resizable_activities"])
+            assertEquals("1", environment.temporaryGlobalSettings["force_desktop_mode_on_external_displays"])
+            assertEquals("1", environment.temporaryGlobalSettings["enable_non_resizable_multi_window"])
+            assertEquals("0", environment.temporarySecureSettings["mirror_built_in_display"])
+            // The user's desktop developer options are never cleared for a session.
+            assertFalse("override_desktop_experience_features" in environment.temporaryGlobalSettings)
+            assertFalse("override_desktop_mode_features" in environment.temporaryGlobalSettings)
+        }
+    }
+
+    @Test fun otherAndroid16DevicesKeepTheirOverlaySpec() {
+        val other = DeviceIdentity("Nothing", "Nothing", "A001", "a001", "a001", "Nothing/a001/build", 36)
+        assertFalse(DesktopEnvironmentRegistry.resolve(other).desktopEligibleOverlay)
+        assertFalse(DesktopEnvironmentRegistry.resolve(pixel).desktopEligibleOverlay) // Android 15
     }
 
     @Test fun galaxyTriFoldUsesNarrowAutoResizeProfile() {

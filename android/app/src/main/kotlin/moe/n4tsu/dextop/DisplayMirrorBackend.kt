@@ -88,14 +88,23 @@ internal class DisplayMirrorBackend(
         preserveSpecs: Set<String>,
         ownContentOnly: Boolean = false,
     ) {
+        // Android 16 desktop windowing needs a flagless overlay (see
+        // DesktopEnvironment.desktopEligibleOverlay). Dextop's own shell still
+        // asks for own_content_only, so it keeps the previous spec.
+        val systemDesktop = environment.desktopEligibleOverlay && !ownContentOnly
         val flags = buildList {
             if (secure) add("secure")
-            if (decorations) add("should_show_system_decorations")
+            if (decorations && !systemDesktop) add("should_show_system_decorations")
             // Plasma supplies its own shell and must not ask the framework or
             // Samsung launcher to populate the display.  This is the overlay
             // display equivalent of YoukiDEX's independently-owned UI layer.
             if (ownContentOnly) add("own_content_only")
-        }.joinToString(separator = ",", prefix = if (secure || decorations || ownContentOnly) "," else "")
+            // Make the phone-side "Overlay #1" preview window untouchable, so a
+            // glimpse of it can never take the touches meant for Dextop. Builds
+            // without this flag ignore it (OverlayDisplayAdapter reads unknown
+            // flags as gravity and falls back to NO_GRAVITY).
+            if (systemDesktop) add("disable_window_interaction")
+        }.joinToString(separator = ",", prefix = ",").let { if (it == ",") "" else it }
         val spec = "${width}x$height/$density$flags"
         val current = Settings.Global.getString(resolver, DISPLAY_SPECIFICATION).orEmpty()
         // A phone and Auto session can legitimately request the same logical

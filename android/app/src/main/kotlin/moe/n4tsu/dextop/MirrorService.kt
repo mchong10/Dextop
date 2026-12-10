@@ -1340,6 +1340,10 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         Thread(task, "Dextop-recents-task").apply { isDaemon = true }
     }
     private val recentsGeneration = AtomicInteger()
+    /** `dumpsys input` probes for the system cursor check; never on the input thread. */
+    private val systemCursorExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "Dextop-system-cursor").apply { isDaemon = true }
+    }
     /** WindowManager/Accessibility window enumeration never runs on the input thread. */
     private val imeRegionProbeExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "Dextop-ime-region").apply { isDaemon = true }
@@ -4833,6 +4837,75 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         inputDegradedReason = null
     }
 
+    /**
+     * Checks that Android drew the system cursor on the desktop, not just
+     * that the virtual pointer exists. On Android 16 with the connected-
+     * displays cursor, the device's display association is ignored for
+     * displays in the topology, so the cursor can land on the phone's own
+     * screen while Dextop hides its software cursor (see SystemCursorRouting).
+     *
+     * If the cursor is elsewhere, take the built-in screen out of the
+     * topology so Android moves the cursor to the desktop. If it still is
+     * not there, fall back to the software cursor for this session instead
+     * of leaving the desktop without any cursor.
+     */
+    private fun scheduleSystemCursorVerification(generation: Long, profile: String, desktopDisplayId: Int) {
+        if (profile == "software" || desktopDisplayId < 0) return
+        fun stillCurrent() = generation == virtualMouseGeneration && active &&
+            activeVirtualPointerProfile() == profile
+        systemCursorExecutor.execute {
+            fun probe(): SystemCursorRouting.Verdict {
+                val result = privilegedAccess.execute("dumpsys", "input")
+                val displays = if (result.succeeded) {
+                    SystemCursorRouting.mouseCursorDisplays(result.output)
+                } else null
+                return SystemCursorRouting.verdict(displays, desktopDisplayId)
+            }
+            // PointerChoreographer creates the controller when InputReader
+            // publishes the device; give it a moment, then poll briefly.
+            var verdict: SystemCursorRouting.Verdict = SystemCursorRouting.Verdict.Unknown
+            for (attempt in 0 until 6) {
+                Thread.sleep(if (attempt == 0) 700L else 500L)
+                verdict = probe()
+                if (verdict !is SystemCursorRouting.Verdict.Unknown) break
+            }
+            var outcome = verdict
+            var topologyChanged = false
+            if (verdict is SystemCursorRouting.Verdict.Elsewhere) {
+                topologyChanged = runCatching {
+                    DisplayTopologyController(this).detachBuiltInDisplayForCursor(desktopDisplayId)
+                        .also { if (it) cursorTopologyFixedFor = desktopDisplayId }
+                }.onFailure {
+                    OperationLog.w(this, "InputRouting", "cursor topology fix failed", it)
+                }.getOrDefault(false)
+                if (topologyChanged) {
+                    Thread.sleep(500L)
+                    outcome = probe()
+                }
+            }
+            val first = verdict
+            val result = outcome
+            val changed = topologyChanged
+            Handler(Looper.getMainLooper()).post {
+                if (!stillCurrent()) return@post
+                val detail = when (result) {
+                    is SystemCursorRouting.Verdict.OnDesktop -> "on_desktop"
+                    is SystemCursorRouting.Verdict.Unknown -> "unknown"
+                    is SystemCursorRouting.Verdict.Elsewhere -> "displays=${result.displays}"
+                }
+                OperationLog.i(
+                    this,
+                    "InputRouting",
+                    "system cursor check profile=$profile desktop=$desktopDisplayId " +
+                        "first=${first.javaClass.simpleName} topologyChanged=$changed result=$detail"
+                )
+                if (result is SystemCursorRouting.Verdict.Elsewhere) {
+                    fallbackToSoftwarePointer("system_cursor_off_desktop:$detail")
+                }
+            }
+        }
+    }
+
     private fun scheduleVirtualMouseReadyCheck(generation: Long, profile: String, attempt: Int) {
         val check = Runnable {
             if (generation != virtualMouseGeneration || !active ||
@@ -4914,6 +4987,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 )
                 Log.i(logTag, "virtual pointer ready profile=$profile $deviceDetails")
                 startRawTouchscreenReaderIfEligible()
+                scheduleSystemCursorVerification(generation, profile, display.displayId)
                 return@Runnable
             }
             if (attempt == 0 || attempt == 5 || attempt == 10 || attempt == 15) {
@@ -6855,7 +6929,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // Binder/input dispatch can block on some One UI builds. Never make a
         // key animation or the rest of the overlay wait for that IPC.
         laptopInputExecutor.execute {
-            if (laptopKeyboard.ready &&
+            if (laptopKeysDeliverable() &&
                 injectLaptopKeyboardEvent(KeyEvent.KEYCODE_BACK, KeyEvent.ACTION_DOWN, 0, 0)
             ) {
                 injectLaptopKeyboardEvent(KeyEvent.KEYCODE_BACK, KeyEvent.ACTION_UP, 0, 0)
@@ -7345,7 +7419,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     }
 
     private fun pasteLaptopSwipeUnicode(value: String): Boolean {
-        if (!laptopKeyboard.ready || value.isEmpty()) return false
+        if (!laptopKeysDeliverable() || value.isEmpty()) return false
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         val previous = clipboard.primaryClip
         clipboard.setPrimaryClip(ClipData.newPlainText("Dextop swipe", value))
@@ -7541,7 +7615,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     }
 
     private fun emitBlackBerryNavigationKey(keyCode: Int) {
-        if (laptopKeyboard.ready &&
+        if (laptopKeysDeliverable() &&
             injectLaptopKeyboardEvent(keyCode, KeyEvent.ACTION_DOWN, 0, 0)
         ) {
             injectLaptopKeyboardEvent(keyCode, KeyEvent.ACTION_UP, 0, 0)
@@ -11547,6 +11621,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     private fun refreshPhysicalInputState() {
         refreshPhysicalMouseState()
+        movePhysicalMiceOntoDesktop("input_devices_changed")
         if (!physicalInputRoutingSupported || !(physicalExternalDisplayConnected || routePhysicalMice)) return
         val id = targetDisplayId
         if (!active || id < 0) return
@@ -11562,6 +11637,45 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 refreshActualRoutingState(display)
                 menuPrimary?.let(::showMainMenu)
             }, 350)
+        }
+    }
+
+    /** Desktop display whose topology the cursor fix already ran for, or -1. */
+    @Volatile
+    private var cursorTopologyFixedFor = -1
+
+    /**
+     * A Bluetooth or USB mouse is unassociated, so on Android 16 its cursor
+     * follows the display topology and starts on the phone's own screen,
+     * behind Dextop's session window. Take the built-in screen out of the
+     * topology once per desktop display, as the virtual pointer check does,
+     * so Android moves every mouse cursor onto the desktop. Restored with the
+     * rest of the topology when the session ends.
+     */
+    private fun movePhysicalMiceOntoDesktop(reason: String) {
+        val id = targetDisplayId
+        if (!active || autoOnlySession || id < 0 || cursorTopologyFixedFor == id) return
+        if (Build.VERSION.SDK_INT < 36) return
+        val externalMouse = InputDevice.getDeviceIds().any { deviceId ->
+            InputDevice.getDevice(deviceId)?.let { device ->
+                device.isExternal && device.name != VIRTUAL_MOUSE_NAME &&
+                    device.name != VIRTUAL_TOUCHPAD_NAME &&
+                    device.sources and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE
+            } == true
+        }
+        if (!externalMouse) return
+        cursorTopologyFixedFor = id
+        systemCursorExecutor.execute {
+            val changed = runCatching {
+                DisplayTopologyController(this).detachBuiltInDisplayForCursor(id)
+            }.onFailure {
+                OperationLog.w(this, "InputRouting", "physical mouse topology fix failed", it)
+            }.getOrDefault(false)
+            OperationLog.i(
+                this,
+                "InputRouting",
+                "physical mouse topology fix reason=$reason display=$id changed=$changed"
+            )
         }
     }
 
@@ -11986,9 +12100,17 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     private val directDeckKeyDownTimes = ConcurrentHashMap<Int, Long>()
 
     /**
-     * Sends an on-screen key through the native uinput keyboard. While that
-     * keyboard is not ready, or rejects the event, the key is dropped: there is
-     * no slower second route.
+     * Sends an on-screen key through the native uinput keyboard.
+     *
+     * Under Dextop Book the key can also go straight to the focused app's
+     * display: always on profiles that set directDeckKeyboardToApp, and
+     * otherwise whenever the uinput keyboard is not ready. Android 16 can
+     * leave that keyboard unassociated with the overlay desktop (or deliver
+     * its keys to the overlay's own focus instead of Book's app display), and
+     * dropping every key then left laptop mode with no typing at all. A key
+     * whose DOWN went direct always sends its UP the same way, so a press is
+     * never split across routes. Outside Book there is still only the uinput
+     * route, and a key is dropped while it is not ready.
      */
     private fun injectLaptopKeyboardEvent(
         keyCode: Int,
@@ -11996,19 +12118,25 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         metaState: Int,
         repeatCount: Int
     ): Boolean {
-        val directShell = if (desktopEnvironment.directDeckKeyboardToApp) {
-            plasmaShell as? moe.n4tsu.dextop.plasma.CompositedWindowShell
-        } else null
-        if (directShell != null) {
-            return injectDeckKeyDirectToApp(directShell, keyCode, action, metaState, repeatCount)
+        val shell = plasmaShell as? moe.n4tsu.dextop.plasma.CompositedWindowShell
+        if (shell != null) {
+            val pressHeldDirect = action != KeyEvent.ACTION_DOWN && directDeckKeyDownTimes.containsKey(keyCode)
+            if (desktopEnvironment.directDeckKeyboardToApp || pressHeldDirect || !laptopKeyboard.ready) {
+                return injectDeckKeyDirectToApp(shell, keyCode, action, metaState, repeatCount)
+            }
         }
         return laptopKeyboard.inject(keyCode, action, metaState, repeatCount)
     }
 
+    /** An on-screen key would reach the desktop now (see [injectLaptopKeyboardEvent]). */
+    private fun laptopKeysDeliverable(): Boolean =
+        laptopKeyboard.ready || plasmaShell is moe.n4tsu.dextop.plasma.CompositedWindowShell
+
     /**
-     * Device profiles that set directDeckKeyboardToApp deliver deck keys to the
-     * composited shell's host display instead of the uinput keyboard. This is
-     * that profile's only route, not a fallback.
+     * Delivers a deck key to the composited shell's host display instead of
+     * the uinput keyboard: the only route on profiles that set
+     * directDeckKeyboardToApp, and Book's fallback while the uinput keyboard
+     * is not ready.
      */
     private fun injectDeckKeyDirectToApp(
         shell: moe.n4tsu.dextop.plasma.CompositedWindowShell,
@@ -12851,6 +12979,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 "DisplayRouting",
                 "externalConnected=${externalDisplays.connected} externalIds=${externalDisplays.displayIds} routedInputs=$routedInputCount"
             )
+            movePhysicalMiceOntoDesktop("display_attached")
             OperationLog.i(this, "DisplayGeometry", displayGeometrySnapshot("mirror_attached", width, height))
             if (!autoOnlySession) startVirtualMouse()
             if (!autoOnlySession && physicalExternalDisplayConnected && routePhysicalMouseToDextop) {

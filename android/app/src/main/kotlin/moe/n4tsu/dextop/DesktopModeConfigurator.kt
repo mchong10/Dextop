@@ -28,7 +28,28 @@ internal class DesktopModeConfigurator(
             OperationLog.i(context, "DesktopMode", "platform-managed environment=${environment.id}")
             return listOf(StrategyAttempt("platform_managed", true, environment.id))
         }
-        return environment.temporaryGlobalSettings.map { (key, value) ->
+        val secureAttempts = environment.temporarySecureSettings.map { (key, value) ->
+            runCatching {
+                val previous = Settings.Secure.getString(resolver, key)
+                sessionJournal.rememberSecure(key, previous)
+                check(Settings.Secure.putString(resolver, key, value)) { moe.n4tsu.dextop.localText("uiSettingRejected") }
+                StrategyAttempt("secure:$key", true, "$previous -> ${value ?: "<deleted>"}")
+            }.getOrElse {
+                OperationLog.w(context, "DesktopMode", "optional secure setting failed key=$key", it)
+                StrategyAttempt("secure:$key", false, it.message.orEmpty())
+            }
+        }
+        if (environment.desktopEligibleOverlay) {
+            // Android's desktop windowing only runs on displays after the
+            // desktop experience developer option was enabled and the phone
+            // rebooted. Dextop cannot turn it on for the current boot.
+            val experience = Settings.Global.getString(resolver, "override_desktop_experience_features")
+            OperationLog.i(
+                context, "DesktopMode",
+                "system desktop overlay override_desktop_experience_features=$experience"
+            )
+        }
+        return secureAttempts + environment.temporaryGlobalSettings.map { (key, value) ->
             runCatching {
                 val previous = Settings.Global.getString(resolver, key)
                 savedGlobals += SavedGlobal(key, previous)

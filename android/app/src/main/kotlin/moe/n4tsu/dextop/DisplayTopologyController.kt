@@ -83,9 +83,109 @@ class DisplayTopologyController(private val context: Context) {
         )
     }
 
+    /**
+     * Takes the built-in screen out of the display topology so Android moves
+     * the system cursor onto the Dextop desktop.
+     *
+     * Android 16's PointerChoreographer only honours a pointer device's
+     * display association when that display is outside the topology. Inside
+     * it, the cursor stays on the current topology display and moves to the
+     * topology's primary display only when the current one leaves the graph.
+     * [activateDextopTopology] builds that graph by hand-writing the parcel,
+     * which breaks whenever a release changes the TreeNode layout. This path
+     * reads and writes through the platform's own DisplayTopology class, so
+     * the parcel always matches the running framework.
+     *
+     * @return true if the topology was changed.
+     */
+    fun detachBuiltInDisplayForCursor(desktopDisplayId: Int): Boolean {
+        val codes = transactionCodes ?: return false
+        if (desktopDisplayId < 0 || desktopDisplayId == android.view.Display.DEFAULT_DISPLAY) return false
+        HiddenApiBypass.addHiddenApiExemptions("")
+        val topologyClass = Class.forName(PLATFORM_TOPOLOGY)
+        val nodeClass = Class.forName("$PLATFORM_TOPOLOGY\$TreeNode")
+        @Suppress("UNCHECKED_CAST")
+        val creator = topologyClass.getField("CREATOR").get(null) as android.os.Parcelable.Creator<Any>
+        val current = transact(codes.get) { _, reply ->
+            reply.readException()
+            if (reply.readInt() == 0) null else creator.createFromParcel(reply)
+        } ?: return false
+        val root = topologyClass.getMethod("getRoot").invoke(current)
+        val find = topologyClass.getMethod("findDisplay", Int::class.javaPrimitiveType, nodeClass)
+        if (find.invoke(null, desktopDisplayId, root) == null) {
+            // Outside the topology the display association already applies.
+            OperationLog.i(context, "DisplayTopology", "cursor fix skipped: display=$desktopDisplayId is not in the topology")
+            return false
+        }
+        val updated = topologyClass.getMethod("copy").invoke(current)
+        val removed = topologyClass.getMethod("removeDisplay", Int::class.javaPrimitiveType)
+            .invoke(updated, android.view.Display.DEFAULT_DISPLAY) as Boolean
+        if (!removed) return false
+        if (!session.getBoolean("snapshot_saved", false) && !session.contains(KEY_PLATFORM_SNAPSHOT)) {
+            val parcel = Parcel.obtain()
+            try {
+                (current as android.os.Parcelable).writeToParcel(parcel, 0)
+                session.edit().putString(
+                    KEY_PLATFORM_SNAPSHOT,
+                    Base64.encodeToString(parcel.marshall(), Base64.NO_WRAP)
+                ).commit()
+            } finally {
+                parcel.recycle()
+            }
+        }
+        writePlatformTopology(codes.set, updated as android.os.Parcelable)
+        val primary = topologyClass.getMethod("getPrimaryDisplayId").invoke(updated)
+        OperationLog.i(
+            context,
+            "DisplayTopology",
+            "removed built-in display from topology for the cursor; desktop=$desktopDisplayId primary=$primary"
+        )
+        return true
+    }
+
+    private fun writePlatformTopology(code: Int, topology: android.os.Parcelable) {
+        transact(code, write = { data ->
+            // AIDL writes a nullable parcelable as a presence flag, then the object.
+            data.writeInt(1)
+            topology.writeToParcel(data, 0)
+        }) { _, reply ->
+            reply.readException()
+        }
+    }
+
+    private fun restorePlatformSnapshot() {
+        val encoded = session.getString(KEY_PLATFORM_SNAPSHOT, null) ?: return
+        val codes = transactionCodes ?: return
+        runCatching {
+            HiddenApiBypass.addHiddenApiExemptions("")
+            @Suppress("UNCHECKED_CAST")
+            val creator = Class.forName(PLATFORM_TOPOLOGY).getField("CREATOR").get(null)
+                as android.os.Parcelable.Creator<Any>
+            val parcel = Parcel.obtain()
+            val topology = try {
+                val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+                parcel.unmarshall(bytes, 0, bytes.size)
+                parcel.setDataPosition(0)
+                creator.createFromParcel(parcel)
+            } finally {
+                parcel.recycle()
+            }
+            writePlatformTopology(codes.set, topology as android.os.Parcelable)
+            OperationLog.i(context, "DisplayTopology", "restored topology from the cursor fix")
+        }.onFailure {
+            OperationLog.w(context, "DisplayTopology", "could not restore topology from the cursor fix", it)
+        }
+        session.edit().remove(KEY_PLATFORM_SNAPSHOT).apply()
+    }
+
     fun restoreDextopTopology() {
         if (!isSupported()) return
-        if (!session.getBoolean("snapshot_saved", false)) return
+        if (!session.getBoolean("snapshot_saved", false)) {
+            restorePlatformSnapshot()
+            return
+        }
+        // The hand-written snapshot predates the cursor fix, so it wins.
+        session.edit().remove(KEY_PLATFORM_SNAPSHOT).apply()
         val wasNull = session.getBoolean("snapshot_was_null", true)
         val topology = if (wasNull) null else {
             val encoded = session.getString("snapshot", null) ?: return
@@ -684,6 +784,8 @@ class DisplayTopologyController(private val context: Context) {
             }.getOrDefault(false)
         }
         private const val KEY_SAVED_ARRANGEMENT = "saved_arrangement_v1"
+        private const val KEY_PLATFORM_SNAPSHOT = "platform_snapshot"
+        private const val PLATFORM_TOPOLOGY = "android.hardware.display.DisplayTopology"
         private const val DISPLAY_INTERFACE = "android.hardware.display.IDisplayManager"
         private const val POSITION_LEFT = 0
         private const val POSITION_TOP = 1

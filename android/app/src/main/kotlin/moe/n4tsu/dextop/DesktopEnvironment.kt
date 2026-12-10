@@ -127,7 +127,21 @@ internal data class DesktopEnvironment(
      * window (Settings, permission dialogs); it also shows the overlay
      * preview window on the phone.
      */
-    val directPlasmaDisplay: Boolean = false
+    val directPlasmaDisplay: Boolean = false,
+    /**
+     * Request the overlay display without should_show_system_decorations.
+     * Android 16 desktop windowing (display content mode management) only
+     * treats an overlay display as a connected desktop when it carries
+     * FLAG_ALLOWS_CONTENT_MODE_SWITCH, and OverlayDisplayAdapter drops that
+     * flag as soon as should_show_system_decorations, own_content_only or
+     * fixed_content_mode is in the spec. Without it WMShell gives windows no
+     * app header, so they cannot be dragged, snapped or resized. Without
+     * content mode management, force_desktop_mode_on_external_displays still
+     * gives a flagless public overlay its decorations.
+     */
+    val desktopEligibleOverlay: Boolean = false,
+    /** Settings.Secure values held for the session and restored afterwards. */
+    val temporarySecureSettings: Map<String, String?> = emptyMap(),
 )
 
 internal enum class DesktopStartupMode {
@@ -192,6 +206,43 @@ internal object DesktopEnvironmentRegistry {
         // is selected. Prefer the older framework mirror paths accordingly.
         mirrorStrategies = listOf("window_manager", "surface_control", "virtual_display")
     )
+
+    /**
+     * Pixel on Android 16+: run Android's own desktop windowing on a plain
+     * overlay display, the same setup as scrcpy --display-id on a simulated
+     * display. A VirtualDisplay cannot host it: DisplayTopologyCoordinator
+     * only admits INTERNAL, EXTERNAL and OVERLAY displays, and WMShell shows
+     * no app header outside the topology.
+     *
+     * The user's desktop developer toggles (override_desktop_experience_features,
+     * override_desktop_mode_features) are left alone. They only take effect
+     * after a reboot, and clearing them for the session turned them off.
+     */
+    internal fun pixelDesktop(identity: DeviceIdentity): DesktopEnvironment =
+        aospFreeform(identity).copy(
+            id = "pixel_desktop",
+            displayName = NativeStrings.text("nativePixelAndroidDesktop"),
+            temporaryGlobalSettings = linkedMapOf(
+                "enable_non_resizable_multi_window" to "1",
+                "force_resizable_activities" to "1",
+                "force_desktop_mode_on_external_displays" to "1",
+            ),
+            // Settings > Connected devices > External displays > Desktop mode:
+            // an overlay display with content mode switching hosts tasks only
+            // while the built-in display is not mirrored.
+            temporarySecureSettings = linkedMapOf("mirror_built_in_display" to "0"),
+            configureFreeformWindowing = false,
+            startupMode = DesktopStartupMode.SYSTEM_MANAGED,
+            defaultWindowManager = "system",
+            desktopEligibleOverlay = true,
+            // Under Dextop Book, laptop-mode keys go straight to the focused
+            // app's display, as on Sony's Android 16 overlay desktop: the
+            // uinput keyboard bound to the overlay delivered nothing there.
+            directDeckKeyboardToApp = true,
+            // Keep Bluetooth/USB mice on the desktop display rather than
+            // following focus into a Book app's own display (as on Sony).
+            pinPhysicalMouseToDesktop = true,
+        )
 
     internal fun samsungDex(autoResizeWithHostDisplay: Boolean = false) = DesktopEnvironment(
         "samsung_dex", "Samsung DeX", true, emptyMap(), false,
